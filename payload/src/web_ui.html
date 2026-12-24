@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>ps5-logd — PS5 Live Log Stream</title>
+<style>
+  :root { color-scheme: dark; --bg:#080d1a; --card:#10182b; --fg:#e8eeff; --muted:#91a0c7; --line:#223055; }
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); padding:20px; }
+  .wrap { max-width:1000px; margin:0 auto; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; margin-bottom:14px; }
+  h1 { margin:0 0 6px; font-size:1.4rem; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:10px; }
+  input, select, button { background:#0b1222; color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:7px 11px; font-size:0.88rem; }
+  button { cursor:pointer; background:#1c2b50; }
+  button:hover { background:#273b6d; }
+  #logbox { background:#060a14; border:1px solid var(--line); border-radius:10px; padding:12px; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:0.82rem; height:420px; overflow:auto; white-space:pre-wrap; }
+  .lvl-error { color:#ff6b6b; }
+  .lvl-warn { color:#ffd166; }
+  .lvl-mark { color:#4da3ff; font-weight:700; }
+  .lvl-info { color:#dbe6ff; }
+  .lvl-debug { color:#8b9dc3; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h1>ps5-logd — Live /dev/klog Stream</h1>
+    <div class="row">
+      <input id="pin" type="password" maxlength="6" placeholder="6-digit PIN" />
+      <input id="filter" placeholder="Filter substring..." />
+      <select id="level">
+        <option value="">All levels</option>
+        <option value="info">info+</option>
+        <option value="warn">warn+</option>
+        <option value="error">error</option>
+        <option value="mark">mark</option>
+      </select>
+      <button onclick="poll(true)">Connect / Refresh</button>
+      <button onclick="addMark()">Inject Marker</button>
+      <button onclick="clearBuf()">Clear</button>
+    </div>
+  </div>
+  <div class="card">
+    <div id="logbox">Enter PIN and click Connect / Refresh...</div>
+  </div>
+</div>
+<script>
+let rid = 1, lastSeq = 0, timer = null;
+async function mcp(name, args) {
+  const pin = document.getElementById('pin').value.trim();
+  const r = await fetch('/mcp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + pin },
+    body: JSON.stringify({ jsonrpc: '2.0', id: rid++, method: 'tools/call', params: { name, arguments: args || {} } })
+  });
+  const j = await r.json();
+  if (!r.ok || j.result?.isError) throw new Error(j.result?.content?.[0]?.text || JSON.stringify(j));
+  return JSON.parse(j.result.content[0].text);
+}
+async function poll(reset) {
+  const box = document.getElementById('logbox');
+  if (reset) { lastSeq = 0; box.innerHTML = ''; }
+  try {
+    const d = await mcp('ps5_log_tail', {
+      since_seq: lastSeq,
+      limit: 100,
+      filter: document.getElementById('filter').value.trim(),
+      level: document.getElementById('level').value
+    });
+    lastSeq = d.latest_seq;
+    for (const e of d.entries) {
+      const div = document.createElement('div');
+      div.className = 'lvl-' + e.level;
+      div.textContent = `#${e.seq} [${e.level.toUpperCase()}] ${e.line}`;
+      box.appendChild(div);
+    }
+    if (d.entries.length) box.scrollTop = box.scrollHeight;
+    if (!timer) timer = setInterval(() => poll(false), 2000);
+  } catch (err) {
+    box.textContent = 'Error: ' + err.message;
+    if (timer) { clearInterval(timer); timer = null; }
+  }
+}
+async function addMark() {
+  const lbl = prompt('Marker label:', 'checkpoint');
+  if (lbl) { await mcp('ps5_log_mark', { label: lbl }); poll(false); }
+}
+async function clearBuf() {
+  await mcp('ps5_log_clear', {});
+  document.getElementById('logbox').innerHTML = '';
+}
+</script>
+</body>
+</html>

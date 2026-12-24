@@ -1,0 +1,18 @@
+[package]
+name = "ps5-log-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared no_std in-memory circular log ring buffer, severity classifier, incremental cursor, and MCP tool catalog for ps5-log-mcp."
+publish = false
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+ps5-mcp-core = { git = "https://github.com/renan-marcel/ps5-mcp-core.git", tag = "v0.1.0", default-features = false }
+
+[dev-dependencies]
+ps5-mcp-core = { git = "https://github.com/renan-marcel/ps5-mcp-core.git", tag = "v0.1.0", features = ["std"] }

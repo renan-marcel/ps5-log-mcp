@@ -1,0 +1,84 @@
+# Builds and tests ps5-log-mcp (no_std Rust PS5 payload ps5-logd.elf).
+# A vX.Y.Z tag publishes a release with ps5-logd.elf and SHA256SUMS.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check version sync
+        run: |
+          ws_ver="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          payload_ver="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' payload/Cargo.toml | head -n1)"
+          if [ -z "$ws_ver" ] || [ "$ws_ver" != "$payload_ver" ]; then
+            echo "::error::Version mismatch: Cargo.toml='$ws_ver', payload/Cargo.toml='$payload_ver'"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$ws_ver" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $ws_ver"
+            exit 1
+          fi
+
+      - name: Fetch pinned PS5_PayloadSDK
+        run: |
+          ref="$(tr -d '\r\n' < docker/sdk.ref)"
+          mkdir -p .cache
+          git init -q "$RUNNER_TEMP/PS5_PayloadSDK"
+          git -C "$RUNNER_TEMP/PS5_PayloadSDK" fetch -q --depth 1 https://github.com/renan-marcel/PS5_PayloadSDK.git "$ref"
+          git -C "$RUNNER_TEMP/PS5_PayloadSDK" archive --format=tar -o "$PWD/.cache/sdk.tar" "$ref"
+
+      - name: Test and compile ps5-logd.elf
+        run: docker build --progress=plain --target out --output type=local,dest=out -f docker/Dockerfile .
+
+      - name: Generate SHA256SUMS
+        working-directory: out
+        run: sha256sum ps5-logd.elf | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ps5-log-mcp
+          path: |
+            out/ps5-logd.elf
+            out/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name ps5-log-mcp --dir out
+          gh release create "$GITHUB_REF_NAME" \
+            out/ps5-logd.elf \
+            out/SHA256SUMS \
+            --verify-tag \
+            --title "ps5-log-mcp $GITHUB_REF_NAME" \
+            --generate-notes
