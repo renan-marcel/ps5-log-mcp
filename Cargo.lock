@@ -3,9 +3,17 @@
 version = 4
 
 [[package]]
-name = "ps5-log-core"
-version = "0.1.0"
+name = "ps5-crash-parse"
+version = "0.2.0"
 dependencies = [
+ "ps5-mcp-core",
+]
+
+[[package]]
+name = "ps5-log-core"
+version = "0.2.0"
+dependencies = [
+ "ps5-crash-parse",
  "ps5-mcp-core",
 ]
 
