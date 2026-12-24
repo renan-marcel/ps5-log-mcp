@@ -3,31 +3,48 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ps5-logd — PS5 Live Log Stream</title>
+<title>ps5-logd — Live /dev/klog &amp; Crash Triage</title>
 <style>
-  :root { color-scheme: dark; --bg:#080d1a; --card:#10182b; --fg:#e8eeff; --muted:#91a0c7; --line:#223055; }
+  :root { color-scheme: dark; --bg:#080d1a; --card:#10182b; --fg:#e8eeff; --muted:#91a0c7; --line:#223055; --accent:#4da3ff; --err:#ff6b6b; --ok:#38d39f; }
   body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); padding:20px; }
-  .wrap { max-width:1000px; margin:0 auto; }
+  .wrap { max-width:1040px; margin:0 auto; }
   .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; margin-bottom:14px; }
   h1 { margin:0 0 6px; font-size:1.4rem; }
   .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:10px; }
+  .tabs { display:flex; gap:8px; margin-top:12px; }
+  .tab { padding:8px 14px; border-radius:8px; border:1px solid var(--line); background:#0c1426; color:var(--muted); cursor:pointer; font-weight:600; }
+  .tab.active { background:#1d2e56; color:var(--fg); border-color:var(--accent); }
   input, select, button { background:#0b1222; color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:7px 11px; font-size:0.88rem; }
   button { cursor:pointer; background:#1c2b50; }
   button:hover { background:#273b6d; }
-  #logbox { background:#060a14; border:1px solid var(--line); border-radius:10px; padding:12px; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:0.82rem; height:420px; overflow:auto; white-space:pre-wrap; }
+  #logbox, #crashViewer { background:#060a14; border:1px solid var(--line); border-radius:10px; padding:12px; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:0.82rem; height:400px; overflow:auto; white-space:pre-wrap; }
   .lvl-error { color:#ff6b6b; }
   .lvl-warn { color:#ffd166; }
   .lvl-mark { color:#4da3ff; font-weight:700; }
   .lvl-info { color:#dbe6ff; }
   .lvl-debug { color:#8b9dc3; }
+  table { width:100%; border-collapse:collapse; font-size:0.86rem; margin-top:8px; }
+  th, td { text-align:left; padding:7px 9px; border-bottom:1px solid var(--line); }
+  .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:0.76rem; background:rgba(56,211,159,0.15); color:var(--ok); border:1px solid rgba(56,211,159,0.35); }
+  .hidden { display:none; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="card">
-    <h1>ps5-logd — Live /dev/klog Stream</h1>
+    <h1>ps5-logd v0.2.0 <span class="pill" id="meta">unified /dev/klog + crashes</span></h1>
     <div class="row">
       <input id="pin" type="password" maxlength="6" placeholder="6-digit PIN" />
+      <button onclick="unlockAll()">Unlock &amp; Connect</button>
+    </div>
+    <div class="tabs">
+      <button id="tabLogs" class="tab active" onclick="switchTab('logs')">Live Logs</button>
+      <button id="tabCrashes" class="tab" onclick="switchTab('crashes')">Crashes (<span id="crashCount">0</span>)</button>
+    </div>
+  </div>
+
+  <div id="paneLogs" class="card">
+    <div class="row" style="margin-top:0;margin-bottom:10px;">
       <input id="filter" placeholder="Filter substring..." />
       <select id="level">
         <option value="">All levels</option>
@@ -36,17 +53,34 @@
         <option value="error">error</option>
         <option value="mark">mark</option>
       </select>
-      <button onclick="poll(true)">Connect / Refresh</button>
-      <button onclick="addMark()">Inject Marker</button>
-      <button onclick="clearBuf()">Clear</button>
+      <button onclick="pollLogs(true)">Refresh</button>
+      <button onclick="addMark()">Inject [MARK]</button>
+      <button onclick="clearBuf()">Clear Ring</button>
     </div>
+    <div id="logbox">Enter PIN and click Unlock &amp; Connect...</div>
   </div>
-  <div class="card">
-    <div id="logbox">Enter PIN and click Connect / Refresh...</div>
+
+  <div id="paneCrashes" class="card hidden">
+    <div class="row" style="margin-top:0;margin-bottom:8px;">
+      <button onclick="loadCrashes()">Refresh Crash Reports</button>
+    </div>
+    <table>
+      <thead><tr><th>Report ID</th><th>Source</th><th>Signal / Module</th><th>Size</th><th>Actions</th></tr></thead>
+      <tbody id="crashRows"><tr><td colspan="5" style="color:var(--muted)">No crash reports loaded yet.</td></tr></tbody>
+    </table>
+    <h3 style="margin:14px 0 6px;font-size:0.95rem;">Crash Report / Extracted Addresses</h3>
+    <pre id="crashViewer">Select a crash report above.</pre>
   </div>
 </div>
 <script>
 let rid = 1, lastSeq = 0, timer = null;
+function switchTab(t) {
+  document.getElementById('paneLogs').classList.toggle('hidden', t !== 'logs');
+  document.getElementById('paneCrashes').classList.toggle('hidden', t !== 'crashes');
+  document.getElementById('tabLogs').classList.toggle('active', t === 'logs');
+  document.getElementById('tabCrashes').classList.toggle('active', t === 'crashes');
+  if (t === 'crashes') loadCrashes();
+}
 async function mcp(name, args) {
   const pin = document.getElementById('pin').value.trim();
   const r = await fetch('/mcp', {
@@ -58,10 +92,17 @@ async function mcp(name, args) {
   if (!r.ok || j.result?.isError) throw new Error(j.result?.content?.[0]?.text || JSON.stringify(j));
   return JSON.parse(j.result.content[0].text);
 }
-async function poll(reset) {
+async function unlockAll() {
+  await pollLogs(true);
+  await loadCrashes();
+}
+async function pollLogs(reset) {
   const box = document.getElementById('logbox');
   if (reset) { lastSeq = 0; box.innerHTML = ''; }
   try {
+    const st = await mcp('ps5_log_status', {});
+    document.getElementById('meta').textContent = `${st.fw || 'PS5'} · ${st.buffered} buffered · ${st.crash_reports_captured} crashes`;
+    document.getElementById('crashCount').textContent = st.crash_reports_captured;
     const d = await mcp('ps5_log_tail', {
       since_seq: lastSeq,
       limit: 100,
@@ -72,11 +113,11 @@ async function poll(reset) {
     for (const e of d.entries) {
       const div = document.createElement('div');
       div.className = 'lvl-' + e.level;
-      div.textContent = `#${e.seq} [${e.level.toUpperCase()}] ${e.line}`;
+      div.textContent = `#${e.seq} [${e.level.toUpperCase()}] ${e.line}` + (e.truncated ? ' [TRUNC]' : '');
       box.appendChild(div);
     }
     if (d.entries.length) box.scrollTop = box.scrollHeight;
-    if (!timer) timer = setInterval(() => poll(false), 2000);
+    if (!timer) timer = setInterval(() => pollLogs(false), 2000);
   } catch (err) {
     box.textContent = 'Error: ' + err.message;
     if (timer) { clearInterval(timer); timer = null; }
@@ -84,11 +125,40 @@ async function poll(reset) {
 }
 async function addMark() {
   const lbl = prompt('Marker label:', 'checkpoint');
-  if (lbl) { await mcp('ps5_log_mark', { label: lbl }); poll(false); }
+  if (lbl) { await mcp('ps5_log_mark', { label: lbl }); pollLogs(false); }
 }
 async function clearBuf() {
   await mcp('ps5_log_clear', {});
   document.getElementById('logbox').innerHTML = '';
+}
+async function loadCrashes() {
+  try {
+    const list = await mcp('ps5_crash_list_reports', { limit: 32 });
+    document.getElementById('crashCount').textContent = list.total_reports;
+    const tb = document.getElementById('crashRows');
+    if (!list.reports || !list.reports.length) {
+      tb.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">No crash reports captured yet.</td></tr>';
+      return;
+    }
+    tb.innerHTML = list.reports.map(r => {
+      const info = r.signal ? `${r.signal}${r.module ? ' · ' + r.module : ''}` : '-';
+      return `<tr><td><code>${r.report_id}</code></td><td>${r.source || 'disk'}</td><td>${info}</td><td>${r.size_bytes} B</td><td><button onclick="viewCrash('${r.report_id}')">Read</button> <button onclick="extractAddrs('${r.report_id}')">Addrs</button></td></tr>`;
+    }).join('');
+  } catch (err) {
+    document.getElementById('crashViewer').textContent = 'Error: ' + err.message;
+  }
+}
+async function viewCrash(id) {
+  try {
+    const res = await mcp('ps5_crash_read_report', { report_id: id, offset: 0, max_bytes: 10240 });
+    document.getElementById('crashViewer').textContent = res.text || '(empty)';
+  } catch (err) { document.getElementById('crashViewer').textContent = 'Error: ' + err.message; }
+}
+async function extractAddrs(id) {
+  try {
+    const res = await mcp('ps5_crash_extract_addresses', { report_id: id });
+    document.getElementById('crashViewer').textContent = JSON.stringify(res, null, 2);
+  } catch (err) { document.getElementById('crashViewer').textContent = 'Error: ' + err.message; }
 }
 </script>
 </body>

@@ -1,0 +1,15 @@
+[package]
+name = "ps5-crash-parse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Reusable no_std PS5 crash parser, CrashDetector state machine (pre/post context + 16-slot FIFO in BSS), ASLR rebase, and safe report_id guardrails."
+publish = false
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+ps5-mcp-core = { git = "https://github.com/renan-marcel/ps5-mcp-core.git", tag = "v0.1.0", default-features = false }

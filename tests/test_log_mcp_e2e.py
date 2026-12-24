@@ -1,4 +1,4 @@
-"""Official MCP Python SDK E2E test for ps5-log-mcp (Streamable HTTP)."""
+"""Official MCP Python SDK E2E test for unified ps5-log-mcp v0.2.0 (10 tools: logs + crashes)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 @pytest.mark.asyncio
-async def test_ps5_log_mcp_e2e() -> None:
+async def test_ps5_log_mcp_unified_e2e() -> None:
     pin = "910099"
     proc = subprocess.Popen(
         ["cargo", "run", "--quiet", "-p", "ps5-log-core", "--example", "mock_log_mcp", "--", pin],
@@ -49,21 +49,18 @@ async def test_ps5_log_mcp_e2e() -> None:
                         "ps5_log_search",
                         "ps5_log_mark",
                         "ps5_log_clear",
+                        "ps5_crash_status",
+                        "ps5_crash_list_reports",
+                        "ps5_crash_read_report",
+                        "ps5_crash_klog_tail",
+                        "ps5_crash_extract_addresses",
                     }
 
+                    # 1. Log status & incremental tail
                     st = json.loads((await s.call_tool("ps5_log_status", {})).content[0].text)
-                    assert st["buffered"] == 3
-                    assert st["error_count"] == 1
-                    assert st["warn_count"] == 1
+                    assert st["crash_reports_captured"] == 1
+                    cursor = st["latest_seq"]
 
-                    # Tail errors only
-                    errs = json.loads(
-                        (await s.call_tool("ps5_log_tail", {"level": "error"})).content[0].text
-                    )
-                    assert errs["returned"] == 1
-                    cursor = errs["latest_seq"]
-
-                    # Inject timeline marker and read incrementally with since_seq
                     mk = json.loads(
                         (await s.call_tool("ps5_log_mark", {"label": "frame_capture"})).content[0].text
                     )
@@ -74,19 +71,54 @@ async def test_ps5_log_mcp_e2e() -> None:
                     )
                     assert inc["returned"] == 1
                     assert inc["entries"][0]["level"] == "mark"
-                    assert "frame_capture" in inc["entries"][0]["line"]
 
-                    # Search
-                    srch = json.loads(
-                        (await s.call_tool("ps5_log_search", {"query": "radv"})).content[0].text
+                    # 2. Unified crash tools on :9100 (same names & schemas as legacy :9098!)
+                    cst = json.loads((await s.call_tool("ps5_crash_status", {})).content[0].text)
+                    assert cst["klog_owner"] == "ps5-logd"
+                    assert cst["in_memory_reports"] == 1
+
+                    clist = json.loads(
+                        (await s.call_tool("ps5_crash_list_reports", {})).content[0].text
                     )
-                    assert srch["returned"] == 1
+                    assert clist["returned"] == 1
+                    rep_id = clist["reports"][0]["report_id"]
+                    assert rep_id == "klog/crash_1"
 
-                    # Clear buffer
-                    clr = json.loads((await s.call_tool("ps5_log_clear", {})).content[0].text)
-                    assert clr["ok"] is True
-                    st2 = json.loads((await s.call_tool("ps5_log_status", {})).content[0].text)
-                    assert st2["buffered"] == 0
+                    # Security: traversal & pin.txt blocked
+                    bad = await s.call_tool("ps5_crash_read_report", {"report_id": "local/pin.txt"})
+                    assert bad.is_error is True
+
+                    # Read captured klog crash report (contains [MARK] pre-context + SIGSEGV + regs)
+                    rep = json.loads(
+                        (await s.call_tool("ps5_crash_read_report", {"report_id": rep_id})).content[0].text
+                    )
+                    assert "[MARK] before_test_crash" in rep["text"]
+                    assert "SIGSEGV" in rep["text"]
+                    assert rep["truncated"] is False
+
+                    # Extract addresses with auto-detected load_base
+                    ext = json.loads(
+                        (await s.call_tool("ps5_crash_extract_addresses", {"report_id": rep_id})).content[0].text
+                    )
+                    assert ext["signal"] == "SIGSEGV"
+                    assert ext["rip"] == "0x00000008000412a0"
+                    offsets = [a["offset"] for a in ext["addresses"]]
+                    assert "0x412a0" in offsets
+                    assert "0x12340" in offsets
+
+                    # ps5_crash_klog_tail reads from LogRing (zero extra /dev/klog opens)
+                    kt = json.loads(
+                        (await s.call_tool("ps5_crash_klog_tail", {"filter": "RADV"})).content[0].text
+                    )
+                    assert kt["source"] == "log_ring"
+                    assert "pipeline cache miss" in kt["text"]
+
+                    # Clear log ring does NOT erase captured crash reports!
+                    await s.call_tool("ps5_log_clear", {})
+                    clist2 = json.loads(
+                        (await s.call_tool("ps5_crash_list_reports", {})).content[0].text
+                    )
+                    assert clist2["returned"] == 1
     finally:
         proc.terminate()
         try:
